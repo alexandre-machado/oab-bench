@@ -47,7 +47,8 @@ The benchmark evaluation pipeline consists of three steps:
 Sabiá-4:
 ```bash
 python3 -m gen_api_answer \
-    --model sabia-4-2026-01-08 \
+    --model sabia-4-2026-01-06 \
+    --run-id "Sabiá-4-2026-01-06" \
     --api-base "https://chat.maritaca.ai/api" \
     --api-key "your-api-key-here" \
     --parallel 10
@@ -57,6 +58,7 @@ GPT-5.2:
 ```bash
 python3 -m gen_api_answer \
     --model gpt-5.2 \
+    --run-id gpt-5.2 \
     --api-key "your-openai-key" \
     --parallel 10
 ```
@@ -65,10 +67,13 @@ Gemini-3-pro-preview:
 ```bash
 python3 -m gen_api_answer \
     --model gemini-3-pro-preview \
+    --run-id gemini-3.1-pro-preview \
     --api-base "https://generativelanguage.googleapis.com/v1beta/openai/" \
     --api-key "your-google-key" \
     --parallel 10  # Google models ignore --max-tokens
 ```
+
+`--run-id` sets both the output filename (`data/oab_bench/model_answer/<run-id>.jsonl`) and the `model_id` recorded in each answer; it must match the identifier used with `--model-list`/`--judge-model` in the next steps.
 
 ### 2. Generate automated evaluations using an LLM judge
 
@@ -78,7 +83,7 @@ We recommend using GPT-5.2 as the judge model with **structured output** (`--str
 ```bash
 python3 -m gen_judgment \
     --judge-model gpt-5.2 \
-    --model-list sabia-4-2026-01-06 \
+    --model-list "Sabiá-4-2026-01-06" \
     --api-base "https://api.openai.com/v1" \
     --api-key "your-openai-key" \
     --parallel 10 \
@@ -89,7 +94,7 @@ Non-structured (legacy):
 ```bash
 python3 -m gen_judgment \
     --judge-model gpt-5.2 \
-    --model-list sabia-4-2026-01-06 \
+    --model-list "Sabiá-4-2026-01-06" \
     --api-base "https://api.openai.com/v1" \
     --api-key "your-openai-key" \
     --parallel 10

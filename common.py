@@ -948,11 +948,21 @@ def check_data(questions, model_answers, ref_answers, models, judges):
         if not jg.ref_based:
             continue
         for q in questions:
-            if q["category"] not in NEED_REF_CATS:
-                continue
-            assert (
-                q["question_id"] in ref_answers[jg.model_name]
-            ), f"Missing reference answer to Question {q['question_id']} for judge {jg.model_name}"
+            if q["category"] in OAB_CATS:
+                # OAB reference answers (evaluation guidelines) are loaded
+                # under the "guidelines" key, not under the judge's model
+                # name (see data/{bench}/reference_answer/guidelines.jsonl).
+                assert "guidelines" in ref_answers, (
+                    "Missing reference_answer/guidelines.jsonl for the OAB "
+                    "benchmark; ref-based judges require it."
+                )
+                assert (
+                    q["question_id"] in ref_answers["guidelines"]
+                ), f"Missing guideline (reference answer) for Question {q['question_id']}"
+            elif q["category"] in NEED_REF_CATS:
+                assert (
+                    q["question_id"] in ref_answers[jg.model_name]
+                ), f"Missing reference answer to Question {q['question_id']} for judge {jg.model_name}"
 
 
 def get_model_list(answer_dir):
