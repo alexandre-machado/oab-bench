@@ -26,6 +26,19 @@ from common import (
 )
 
 
+def single_judgment_output_file(bench_name, judge_model, structured):
+    """Build the output path for mode=="single" judgments.
+
+    Structured and non-structured runs must resolve to different files so that
+    running both modes in sequence never mixes judgments of different formats
+    into the same append-mode file (see bug #1).
+    """
+    judge_model_slug = judge_model.replace('/', '_')
+    if not structured:
+        judge_model_slug += "_nonstructured"
+    return f"data/{bench_name}/model_judgment/{judge_model_slug}_single.jsonl"
+
+
 def make_match(
     questions,
     models,
@@ -310,8 +323,8 @@ if __name__ == "__main__":
     if args.mode == "single":
         judges = make_judge_single(args.judge_model, judge_prompts)
         play_a_match_func = play_a_match_single
-        output_file = (
-            f"data/{args.bench_name}/model_judgment/{args.judge_model.replace('/', '_')}_single.jsonl" 
+        output_file = single_judgment_output_file(
+            args.bench_name, args.judge_model, args.structured
         )
         make_match_func = make_match_single
         baseline_model = None
