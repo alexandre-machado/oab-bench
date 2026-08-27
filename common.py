@@ -29,14 +29,17 @@ API_TIMEOUT_OUTPUT = "$TIMEOUT$"
 # using the streaming Messages API instead of a single blocking call.
 ANTHROPIC_STREAMING_THRESHOLD = 8192
 
-# Claude models whose Messages API no longer accepts sampling parameters
-# (temperature/top_p/top_k) — sending them returns a 400. Keep this list in
-# sync with the model ids this harness is expected to evaluate.
-ANTHROPIC_NO_TEMPERATURE_MODELS = {
-    "claude-opus-5",
-    "claude-sonnet-5",
-    "claude-opus-4-8",
-    "claude-opus-4-7",
+# Legacy Claude models whose Messages API still accepts sampling parameters
+# (temperature/top_p/top_k). Any model NOT in this list — including an
+# unknown or future model id this harness hasn't been updated for yet — is
+# assumed to reject temperature, since that's the direction Anthropic has
+# been moving newer model releases. Defaulting the other way (assume
+# supported unless listed) would mean every new model release 400s until
+# someone adds it here.
+ANTHROPIC_LEGACY_TEMPERATURE_MODELS = {
+    "claude-opus-4-6",
+    "claude-sonnet-4-6",
+    "claude-haiku-4-5",
 }
 
 TIE_DELTA = 0.1
@@ -734,11 +737,12 @@ def chat_completion_openai_azure(model, conv, temperature, max_tokens, api_dict=
 def _anthropic_supports_temperature(model: str) -> bool:
     """Whether the Messages API for this model still accepts `temperature`.
 
-    Opus 5, Sonnet 5, Opus 4.8 and Opus 4.7 dropped sampling parameters
-    (temperature/top_p/top_k) from the Messages API; sending them returns a
-    400. Everything else still accepts it.
+    Only the fixed set of legacy models in ANTHROPIC_LEGACY_TEMPERATURE_MODELS
+    still accept sampling parameters (temperature/top_p/top_k); every other
+    model — including one this harness doesn't know about yet — is assumed to
+    reject it, since sending it would otherwise 400 deterministically.
     """
-    return model not in ANTHROPIC_NO_TEMPERATURE_MODELS
+    return model in ANTHROPIC_LEGACY_TEMPERATURE_MODELS
 
 
 def chat_completion_anthropic(
@@ -771,6 +775,14 @@ def chat_completion_anthropic(
             if "timeout" in api_dict:
                 client_kwargs["timeout"] = api_dict["timeout"]
         client = anthropic.Anthropic(**client_kwargs)
+    elif api_dict is not None:
+        # A shared client was passed in (e.g. built once in gen_api_answer.py
+        # for connection pooling); still honor per-call overrides instead of
+        # silently ignoring them, mirroring chat_completion_openai's behavior.
+        if "api_base" in api_dict:
+            client.base_url = api_dict["api_base"]
+        if "api_key" in api_dict:
+            client.api_key = api_dict["api_key"]
 
     # conv is built via the OpenAI-style template (system message as the
     # first entry of the array); Anthropic wants it as a separate top-level
@@ -830,12 +842,25 @@ def chat_completion_anthropic(
         except anthropic.APITimeoutError as e:
             print(type(e), e)
             time.sleep(API_RETRY_SLEEP)
-        except (
-            anthropic.RateLimitError,
-            anthropic.APIStatusError,
-            anthropic.APIConnectionError,
-            anthropic.AnthropicError,
-        ) as e:
+        except anthropic.RateLimitError as e:
+            # 429 is transient; worth retrying.
+            all_timeouts = False
+            print(type(e), e)
+            time.sleep(API_RETRY_SLEEP)
+        except anthropic.APIStatusError as e:
+            all_timeouts = False
+            status = getattr(e, "status_code", None)
+            if status is not None and 400 <= status < 500:
+                # A 4xx other than 429 (bad request, unsupported param,
+                # invalid model id, auth failure, ...) is deterministic:
+                # retrying API_MAX_RETRY times would never succeed and would
+                # burn ~API_MAX_RETRY * API_RETRY_SLEEP seconds per question
+                # for nothing. Fail fast instead.
+                print(type(e), e, "-- not retrying, 4xx is not transient")
+                return API_ERROR_OUTPUT, None
+            print(type(e), e)
+            time.sleep(API_RETRY_SLEEP)
+        except (anthropic.APIConnectionError, anthropic.AnthropicError) as e:
             all_timeouts = False
             print(type(e), e)
             time.sleep(API_RETRY_SLEEP)
