@@ -18,6 +18,7 @@ from common import (
     load_questions,
     temperature_config,
     chat_completion_openai,
+    chat_completion_anthropic,
     API_TIMEOUT_OUTPUT,
 )
 from conversation import get_conv_template as get_conversation_template
@@ -26,6 +27,7 @@ from conversation import get_conv_template as get_conversation_template
 def get_answer(
     question: dict, model: str, num_choices: int, max_tokens: int, reasoning_effort: str, answer_file: str,
     api_base: str = None, api_key: str = None, client=None,
+    provider: str = "openai", thinking: str = None, effort: str = None,
 ):
     assert (
         args.force_temperature is not None and "required_temperature" in question.keys()
@@ -59,7 +61,13 @@ def get_answer(
             if api_base is not None:
                 api_dict["api_base"] = api_base
 
-            content, usage = chat_completion_openai(model, conv, temperature, max_tokens, api_dict, client, reasoning_effort)
+            if provider == "anthropic":
+                content, usage = chat_completion_anthropic(
+                    model, conv, temperature, max_tokens, api_dict, client,
+                    thinking=thinking, effort=effort,
+                )
+            else:
+                content, usage = chat_completion_openai(model, conv, temperature, max_tokens, api_dict, client, reasoning_effort)
             if content == API_TIMEOUT_OUTPUT:
                 sample_timed_out = True
             conv.update_last_message(content)
@@ -149,10 +157,42 @@ if __name__ == "__main__":
         default=600,
         help="Per-request timeout in seconds for OpenAI API calls (default: 600).",
     )
+    parser.add_argument(
+        "--provider",
+        type=str,
+        default="openai",
+        choices=["openai", "anthropic"],
+        help="Which API backend to use to generate answers (default: openai).",
+    )
+    parser.add_argument(
+        "--thinking",
+        type=str,
+        default=None,
+        choices=["adaptive"],
+        help="Anthropic-only: enable extended thinking (only used with --provider anthropic).",
+    )
+    parser.add_argument(
+        "--effort",
+        type=str,
+        default=None,
+        choices=["low", "medium", "high", "xhigh", "max"],
+        help="Anthropic-only: output_config effort level (only used with --provider anthropic).",
+    )
     args = parser.parse_args()
 
     request_timeout = httpx.Timeout(args.request_timeout)
-    openai_client = OpenAI(api_key=args.api_key, base_url=args.api_base, timeout=request_timeout) if args.api_key else OpenAI(base_url=args.api_base, timeout=request_timeout) if args.api_base else OpenAI(timeout=request_timeout)
+
+    if args.provider == "anthropic":
+        import anthropic as anthropic_sdk
+
+        anthropic_client_kwargs = {"timeout": request_timeout}
+        if args.api_key:
+            anthropic_client_kwargs["api_key"] = args.api_key
+        if args.api_base:
+            anthropic_client_kwargs["base_url"] = args.api_base
+        api_client = anthropic_sdk.Anthropic(**anthropic_client_kwargs)
+    else:
+        api_client = OpenAI(api_key=args.api_key, base_url=args.api_base, timeout=request_timeout) if args.api_key else OpenAI(base_url=args.api_base, timeout=request_timeout) if args.api_base else OpenAI(timeout=request_timeout)
 
     question_file = f"data/{args.bench_name}/question.jsonl"
     questions = load_questions(question_file, args.question_begin, args.question_end)
@@ -184,7 +224,10 @@ if __name__ == "__main__":
                 answer_file,
                 args.api_base,
                 args.api_key,
-                openai_client,
+                api_client,
+                args.provider,
+                args.thinking,
+                args.effort,
             )
             futures.append(future)
 

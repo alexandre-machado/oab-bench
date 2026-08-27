@@ -25,6 +25,20 @@ API_RETRY_SLEEP = 10
 API_ERROR_OUTPUT = "$ERROR$"
 API_TIMEOUT_OUTPUT = "$TIMEOUT$"
 
+# Above this many output tokens, Anthropic requires (or strongly recommends)
+# using the streaming Messages API instead of a single blocking call.
+ANTHROPIC_STREAMING_THRESHOLD = 8192
+
+# Claude models whose Messages API no longer accepts sampling parameters
+# (temperature/top_p/top_k) — sending them returns a 400. Keep this list in
+# sync with the model ids this harness is expected to evaluate.
+ANTHROPIC_NO_TEMPERATURE_MODELS = {
+    "claude-opus-5",
+    "claude-sonnet-5",
+    "claude-opus-4-8",
+    "claude-opus-4-7",
+}
+
 TIE_DELTA = 0.1
 
 # Categories that need reference answers
@@ -717,30 +731,118 @@ def chat_completion_openai_azure(model, conv, temperature, max_tokens, api_dict=
     return output
 
 
-def chat_completion_anthropic(model, conv, temperature, max_tokens, api_dict=None):
-    if api_dict is not None and "api_key" in api_dict:
-        api_key = api_dict["api_key"]
-    else:
-        api_key = os.environ["ANTHROPIC_API_KEY"]
+def _anthropic_supports_temperature(model: str) -> bool:
+    """Whether the Messages API for this model still accepts `temperature`.
 
-    output = API_ERROR_OUTPUT
+    Opus 5, Sonnet 5, Opus 4.8 and Opus 4.7 dropped sampling parameters
+    (temperature/top_p/top_k) from the Messages API; sending them returns a
+    400. Everything else still accepts it.
+    """
+    return model not in ANTHROPIC_NO_TEMPERATURE_MODELS
+
+
+def chat_completion_anthropic(
+    model,
+    conv,
+    temperature,
+    max_tokens,
+    api_dict=None,
+    client=None,
+    thinking=None,
+    effort=None,
+):
+    """Generate a chat completion using the Anthropic Messages API.
+
+    Mirrors chat_completion_openai's contract: returns a (content, usage_info)
+    tuple, where usage_info is a plain dict (or None on failure), so callers
+    in gen_api_answer.py can treat both providers uniformly.
+
+    `thinking` is expected to be a thinking config dict (e.g. {"type":
+    "adaptive"}) or the bare string "adaptive"; `effort` is one of
+    low|medium|high|xhigh|max and is passed via output_config.
+    """
+    if client is None:
+        client_kwargs = {}
+        if api_dict is not None:
+            if "api_key" in api_dict:
+                client_kwargs["api_key"] = api_dict["api_key"]
+            if "api_base" in api_dict:
+                client_kwargs["base_url"] = api_dict["api_base"]
+            if "timeout" in api_dict:
+                client_kwargs["timeout"] = api_dict["timeout"]
+        client = anthropic.Anthropic(**client_kwargs)
+
+    # conv is built via the OpenAI-style template (system message as the
+    # first entry of the array); Anthropic wants it as a separate top-level
+    # `system` argument instead.
+    messages = conv.to_openai_api_messages()
+    system_message = ""
+    if messages and messages[0].get("role") == "system":
+        system_message = messages[0]["content"]
+        messages = messages[1:]
+    # Drop any trailing turn with no content yet (e.g. the assistant slot
+    # get_conv_template leaves as None before the response comes back).
+    messages = [m for m in messages if m.get("content") is not None]
+
+    resolved_max_tokens = max_tokens if max_tokens is not None else 4096
+
+    common_args = {
+        "model": model,
+        "messages": messages,
+        "max_tokens": resolved_max_tokens,
+    }
+    if system_message:
+        common_args["system"] = system_message
+
+    if temperature is not None and _anthropic_supports_temperature(model):
+        common_args["temperature"] = temperature
+
+    if thinking:
+        common_args["thinking"] = {"type": thinking} if isinstance(thinking, str) else thinking
+
+    if effort:
+        common_args["output_config"] = {"effort": effort}
+
+    use_streaming = resolved_max_tokens > ANTHROPIC_STREAMING_THRESHOLD
+
+    all_timeouts = True
     for _ in range(API_MAX_RETRY):
         try:
-            c = anthropic.Anthropic(api_key=api_key)
-            prompt = conv.get_prompt()
-            response = c.completions.create(
-                model=model,
-                prompt=prompt,
-                stop_sequences=[anthropic.HUMAN_PROMPT],
-                max_tokens_to_sample=max_tokens,
-                temperature=temperature,
+            if use_streaming:
+                with client.messages.stream(**common_args) as stream:
+                    response = stream.get_final_message()
+            else:
+                response = client.messages.create(**common_args)
+
+            content = "".join(
+                block.text
+                for block in response.content
+                if getattr(block, "type", None) == "text"
             )
-            output = response.completion
-            break
-        except anthropic.APIError as e:
+
+            usage_info = response.usage
+            if usage_info is not None and hasattr(usage_info, "model_dump"):
+                usage_info = usage_info.model_dump()
+            elif usage_info is not None and not isinstance(usage_info, dict):
+                usage_info = dict(usage_info)
+
+            return content, usage_info
+        except anthropic.APITimeoutError as e:
             print(type(e), e)
             time.sleep(API_RETRY_SLEEP)
-    return output.strip()
+        except (
+            anthropic.RateLimitError,
+            anthropic.APIStatusError,
+            anthropic.APIConnectionError,
+            anthropic.AnthropicError,
+        ) as e:
+            all_timeouts = False
+            print(type(e), e)
+            time.sleep(API_RETRY_SLEEP)
+
+    if all_timeouts:
+        return API_TIMEOUT_OUTPUT, None
+    return API_ERROR_OUTPUT, None
 
 
 def chat_completion_palm(chat_state, model, conv, temperature, max_tokens):
